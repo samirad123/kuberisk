@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+venv/
+.env
+.env.*
+
+# Generated scan reports
+data/trivy-report.json
+
+# Operating system
+.DS_Store
+
+# IDE
+.vscode/
+.idea/
