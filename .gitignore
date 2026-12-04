@@ -17,3 +17,8 @@ data/trivy-report.json
 # IDE
 .vscode/
 .idea/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
