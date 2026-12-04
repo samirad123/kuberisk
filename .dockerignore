@@ -1,0 +1,11 @@
+.git
+.gitignore
+.env
+*.pem
+*.key
+*.db
+*.backup
+venv
+__pycache__
+.pytest_cache
+.DS_Store

@@ -3,6 +3,7 @@ import hashlib
 import subprocess
 import tempfile
 import difflib
+import httpx
 
 import streamlit as st
 import pandas as pd
@@ -13,7 +14,7 @@ from scanner.remediation import (
     apply_remediations,
     generate_remediation
 )
-from scanner.parser import parse_trivy_report
+
 from scanner.risk_engine import prioritize_findings
 
 
@@ -28,10 +29,96 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-REPORT_PATH = "data/trivy-report.json"
+
 
 os.makedirs("data", exist_ok=True)
 
+# ==================================================
+# KUBERISK API CONNECTION
+# ==================================================
+
+API_BASE_URL = os.getenv(
+    "KUBERISK_API_URL",
+    "http://127.0.0.1:8000"
+).rstrip("/")
+
+
+def get_github_repositories():
+    """Retrieve repositories accessible to the KubeRisk GitHub App."""
+
+    try:
+        response = httpx.get(
+            f"{API_BASE_URL}/github/repositories",
+            timeout=30.0
+        )
+        response.raise_for_status()
+
+        return response.json().get("repositories", [])
+
+    except httpx.HTTPError as error:
+        st.error(f"Could not connect to GitHub integration: {error}")
+        return []
+
+
+def run_github_scan(repository, branch=None):
+    """Trigger a GitHub repository security scan."""
+
+    try:
+        response = httpx.post(
+            f"{API_BASE_URL}/scan/github",
+            json={
+                "repository_full_name": repository,
+                "branch": branch
+            },
+            timeout=300.0
+        )
+
+        response.raise_for_status()
+        return response.json()
+
+    except httpx.HTTPStatusError as error:
+        try:
+            detail = error.response.json().get("detail", str(error))
+        except ValueError:
+            detail = str(error)
+
+        st.error(f"GitHub scan failed: {detail}")
+        return None
+
+    except httpx.HTTPError as error:
+        st.error(f"Could not communicate with KubeRisk API: {error}")
+        return None
+
+
+def get_scan_history():
+    """Retrieve previously completed scans."""
+
+    try:
+        response = httpx.get(
+            f"{API_BASE_URL}/scans",
+            timeout=30.0
+        )
+        response.raise_for_status()
+
+        return response.json()
+
+    except httpx.HTTPError as error:
+        st.error(f"Could not retrieve scan history: {error}")
+        return []
+def get_scan_details(scan_id):
+    """Retrieve details and findings for a specific scan."""
+
+    try:
+        response = httpx.get(
+            f"{API_BASE_URL}/scans/{scan_id}",
+            timeout=30.0
+        )
+        response.raise_for_status()
+        return response.json()
+
+    except httpx.HTTPError as error:
+        st.error(f"Could not retrieve scan details: {error}")
+        return None
 SUPPORTED_REMEDIATIONS = [
     "KSV-0017",
     "KSV-0001",
@@ -209,10 +296,16 @@ with st.sidebar:
     st.markdown("**NAVIGATION**")
 
     page = st.radio(
-        "Navigate",
-        ["Overview", "Findings", "Remediation"],
-        label_visibility="collapsed"
-    )
+    "Navigate",
+    [
+        "Overview",
+        "GitHub Repositories",
+        "Findings",
+        "Scan History",
+        "Remediation"
+    ],
+    label_visibility="collapsed"
+)
 
     st.divider()
 
@@ -242,59 +335,51 @@ with st.sidebar:
             type="primary",
             use_container_width=True
         ):
-
             st.session_state["scan_complete"] = False
             st.session_state["proposed_yaml"] = None
             st.session_state["proposed_for"] = None
 
             try:
+                yaml_text = uploaded_bytes.decode("utf-8")
 
-                with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    suffix=".yaml",
-                    dir="data",
-                    delete=True
-                ) as temp_file:
-
-                    temp_file.write(uploaded_bytes)
-                    temp_file.flush()
-
-                    result = subprocess.run(
-                        [
-                            "trivy",
-                            "config",
-                            "--skip-check-update",
-                            "--format",
-                            "json",
-                            "--output",
-                            REPORT_PATH,
-                            temp_file.name
-                        ],
-                        capture_output=True,
-                        text=True,
-                        timeout=120
+                with st.spinner("Scanning Kubernetes configuration..."):
+                    response = httpx.post(
+                        f"{API_BASE_URL}/scan",
+                        files={
+                            "file": (
+                                uploaded_file.name,
+                                uploaded_bytes,
+                                "application/x-yaml"
+                            )
+                        },
+                        timeout=180.0
                     )
 
-                if result.returncode != 0:
-                    st.error("Trivy scan failed.")
-                    st.code(result.stderr)
-                else:
+                response.raise_for_status()
+                scan_result = response.json()
 
-                    st.session_state["uploaded_yaml"] = (
-                        uploaded_bytes.decode("utf-8")
-                    )
+                st.session_state["uploaded_yaml"] = yaml_text
+                st.session_state["scan_result"] = scan_result
+                st.session_state["findings"] = scan_result.get("findings", [])
+                st.session_state["scan_complete"] = True
 
-                    st.session_state["scan_complete"] = True
-                    st.success("Scan completed successfully.")
-
-            except FileNotFoundError:
-                st.error("Trivy was not found. Check your installation.")
-
-            except subprocess.TimeoutExpired:
-                st.error("Scan timed out. Please try again.")
+                st.success("Scan completed successfully.")
 
             except UnicodeDecodeError:
                 st.error("Please upload a UTF-8 encoded YAML file.")
+
+            except httpx.HTTPStatusError as error:
+                try:
+                    detail = error.response.json().get(
+                        "detail", str(error)
+                    )
+                except ValueError:
+                    detail = str(error)
+
+                st.error(f"Scan failed: {detail}")
+
+            except httpx.HTTPError as error:
+                st.error(f"Could not connect to KubeRisk API: {error}")
 
             except Exception as error:
                 st.error(f"Scan error: {error}")
@@ -314,44 +399,391 @@ with st.sidebar:
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.caption("KubeRisk MVP · Security analysis")
+# ==================================================
+# GITHUB REPOSITORIES PAGE
+# ==================================================
 
+if page == "GitHub Repositories":
+
+    st.markdown(
+        '<span class="small-muted">GITHUB SECURITY SCANNING</span>',
+        unsafe_allow_html=True
+    )
+
+    st.title("GitHub Repositories")
+
+    st.caption(
+        "Scan Kubernetes configuration files directly from "
+        "repositories connected to your GitHub App."
+    )
+
+    st.divider()
+
+    st.subheader("Connected Repositories")
+
+    if st.button("Refresh Repositories"):
+        st.session_state["github_repositories"] = None
+
+    if (
+        "github_repositories" not in st.session_state
+        or st.session_state["github_repositories"] is None
+    ):
+        with st.spinner("Retrieving GitHub repositories..."):
+            st.session_state["github_repositories"] = (
+                get_github_repositories()
+            )
+
+    repositories = st.session_state["github_repositories"]
+
+    if not repositories:
+        st.warning(
+            "No repositories found. Check your GitHub App installation."
+        )
+        st.stop()
+
+    repository_options = {
+        repo["full_name"]: repo
+        for repo in repositories
+    }
+
+    selected_repository = st.selectbox(
+        "Select a repository",
+        list(repository_options.keys())
+    )
+
+    selected_repo = repository_options[selected_repository]
+
+    st.markdown(
+        f"**Visibility:** "
+        f"{'Private' if selected_repo['private'] else 'Public'}"
+    )
+
+    st.markdown(
+        f"**Default branch:** `{selected_repo['default_branch']}`"
+    )
+
+    branch = st.text_input(
+        "Branch",
+        value=selected_repo["default_branch"],
+        help="Enter the branch you want KubeRisk to scan."
+    )
+
+    st.divider()
+
+    if st.button(
+        "Run Repository Security Scan",
+        type="primary",
+        use_container_width=True
+    ):
+
+        if not branch.strip():
+            st.error("Please enter a branch name.")
+
+        else:
+            with st.spinner(
+                "Scanning repository configuration files with Trivy..."
+            ):
+                result = run_github_scan(
+                    selected_repository,
+                    branch.strip()
+                )
+
+            if result:
+
+                st.session_state["github_scan_result"] = result
+
+                st.success("Repository scan completed.")
+
+    result = st.session_state.get("github_scan_result")
+
+    if result:
+
+        st.divider()
+        st.subheader("Latest Scan Results")
+
+        st.caption(
+            f"Repository: {selected_repository}"
+        )
+
+        st.metric(
+            "Total Findings",
+            result.get("total_findings", 0)
+        )
+
+        severity = result.get("severity_summary", {})
+
+        if severity:
+            st.markdown("### Severity Breakdown")
+
+            columns = st.columns(4)
+
+            for column, level in zip(
+                columns,
+                ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+            ):
+                column.metric(
+                    level,
+                    severity.get(level, 0)
+                )
+
+        st.markdown("### Scan Information")
+
+        st.write(
+            f"**Scan ID:** {result.get('scan_id', 'N/A')}"
+        )
+
+        st.write(
+            f"**Status:** {result.get('status', 'N/A')}"
+        )
+
+        st.write(
+            f"**Files scanned:** "
+            f"{result.get('total_files_scanned', 0)}"
+        )
+
+        findings = result.get("findings", [])
+
+        if findings:
+            st.markdown("### Detected Findings")
+
+            findings_df = pd.DataFrame(findings)
+
+            display_columns = [
+                column
+                for column in [
+                    "risk_score",
+                    "severity",
+                    "id",
+                    "title",
+                    "source_file",
+                    "resource"
+                ]
+                if column in findings_df.columns
+            ]
+
+            st.dataframe(
+                findings_df[display_columns],
+                use_container_width=True,
+                hide_index=True
+            )
+
+        errors = result.get("scan_errors", [])
+
+        if errors:
+            with st.expander("View scan warnings and errors"):
+                st.json(errors)
+
+    st.stop()
+# ==================================================
+# SCAN HISTORY PAGE
+# ==================================================
+
+if page == "Scan History":
+
+    st.markdown(
+        '<span class="small-muted">SECURITY SCAN RECORDS</span>',
+        unsafe_allow_html=True
+    )
+
+    st.title("Scan History")
+
+    st.caption(
+        "Review previous Kubernetes YAML and GitHub repository scans."
+    )
+
+    st.divider()
+
+    if st.button("Refresh Scan History"):
+        st.session_state["scan_history"] = None
+
+    if (
+        "scan_history" not in st.session_state
+        or st.session_state["scan_history"] is None
+    ):
+        with st.spinner("Loading scan history..."):
+            st.session_state["scan_history"] = get_scan_history()
+
+    history = st.session_state["scan_history"]
+
+    if not history:
+        st.info("No previous scans found.")
+        st.stop()
+
+    history_df = pd.DataFrame(history)
+
+    st.subheader("Previous Scans")
+
+    display_columns = [
+        "scan_id",
+        "filename",
+        "kind",
+        "name",
+        "status",
+        "total_findings",
+        "created_at"
+    ]
+
+    st.dataframe(
+        history_df[display_columns],
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.divider()
+
+    st.subheader("Inspect a Previous Scan")
+
+    scan_ids = [item["scan_id"] for item in history]
+
+    selected_scan_id = st.selectbox(
+        "Select a scan",
+        scan_ids,
+        format_func=lambda scan_id: next(
+            (
+                f"#{item['scan_id']} — {item['name']} "
+                f"({item['total_findings']} findings)"
+                for item in history
+                if item["scan_id"] == scan_id
+            ),
+            f"Scan #{scan_id}"
+        )
+    )
+
+    if st.button("View Scan Details", type="primary"):
+
+        with st.spinner("Retrieving scan details..."):
+            details = get_scan_details(selected_scan_id)
+
+        if details:
+            st.session_state["selected_history_scan"] = details
+
+    details = st.session_state.get("selected_history_scan")
+
+    if details and details.get("scan_id") == selected_scan_id:
+
+        st.divider()
+        st.subheader("Scan Details")
+
+        st.write(f"**Scan ID:** {details['scan_id']}")
+        st.write(f"**Name:** {details.get('name')}")
+        st.write(f"**Type:** {details.get('kind')}")
+        st.write(f"**Status:** {details.get('status')}")
+
+        findings = details.get("findings", [])
+
+        st.metric("Total Findings", len(findings))
+
+        if findings:
+
+            findings_df = pd.DataFrame(findings)
+
+            st.subheader("Findings")
+
+            st.dataframe(
+                findings_df,
+                use_container_width=True,
+                hide_index=True
+            )
+
+        else:
+            st.success("No findings were recorded for this scan.")
+
+    st.stop()
+# ==================================================
+# LOAD FINDINGS
+# ==================================================
 
 # ==================================================
 # LOAD FINDINGS
 # ==================================================
 
-if not st.session_state["scan_complete"]:
-    st.title("Security Overview")
-    st.info(
-        "Upload a Kubernetes YAML file in the sidebar and run a scan "
-        "to view your security posture."
+findings = []
+active_scan_source = None
+active_scan_name = None
+active_scan_id = None
+
+# PRIORITY 1: Use the latest locally uploaded YAML scan
+if st.session_state["scan_complete"]:
+
+    findings = st.session_state.get("findings") or []
+
+    scan_result = st.session_state.get("scan_result") or {}
+
+    active_scan_source = "Uploaded YAML"
+    active_scan_name = scan_result.get("filename", "Local YAML Scan")
+    active_scan_id = scan_result.get("scan_id")
+
+# PRIORITY 2: Load the latest saved scan from the database
+else:
+
+    history = get_scan_history()
+
+    if not history:
+        st.title("Security Overview")
+        st.info(
+            "No previous scans found. Upload a Kubernetes YAML file "
+            "or scan a GitHub repository to get started."
+        )
+        st.stop()
+
+    latest_scan = history[0]
+
+    details = get_scan_details(latest_scan["scan_id"])
+
+    if not details:
+        st.error("Could not retrieve the latest scan.")
+        st.stop()
+
+    findings = details.get("findings", [])
+
+    active_scan_source = details.get("kind", "Saved Scan")
+    active_scan_name = details.get("name", "Unknown")
+    active_scan_id = details.get("scan_id")
+
+# Create the findings DataFrame
+if findings:
+
+    df = pd.DataFrame(findings)
+
+    if "risk_score" not in df.columns:
+        df["risk_score"] = 0
+
+    if "severity" not in df.columns:
+        df["severity"] = "UNKNOWN"
+
+    df = df.sort_values(
+        "risk_score",
+        ascending=False
+    ).reset_index(drop=True)
+
+else:
+
+    df = pd.DataFrame(
+        columns=[
+            "risk_score",
+            "severity",
+            "id",
+            "title",
+            "description",
+            "resolution",
+            "resource"
+        ]
     )
-    st.stop()
-
-
-try:
-
-    findings = parse_trivy_report(REPORT_PATH)
-    findings = prioritize_findings(findings)
-
-except Exception as error:
-    st.error(f"Could not load scan results: {error}")
-    st.stop()
-
-
-if not findings:
-    st.success("No security findings detected.")
-    st.stop()
-
-
-df = pd.DataFrame(findings)
-
-df = df.sort_values(
-    "risk_score",
-    ascending=False
-).reset_index(drop=True)
 
 st.session_state["findings"] = findings
+
+# Display the active scan context
+if page in ["Overview", "Findings", "Remediation"]:
+
+    st.caption(
+        f"Active scan: {active_scan_name} "
+        f"· Source: {active_scan_source}"
+        + (
+            f" · Scan ID: {active_scan_id}"
+            if active_scan_id is not None
+            else ""
+        )
+    )
 
 
 # ==================================================
@@ -478,6 +910,7 @@ if page == "Overview":
     )
 
 
+
 # ==================================================
 # FINDINGS PAGE
 # ==================================================
@@ -492,85 +925,161 @@ elif page == "Findings":
     st.title("Security Findings")
 
     st.caption(
-        "Explore detected misconfigurations and inspect their source context."
+        "Explore detected misconfigurations, identify affected files, "
+        "and inspect recommended security fixes."
     )
 
+    st.divider()
+
+    if df.empty:
+        st.success("No security findings detected.")
+        st.stop()
+
+    # Search
     search = st.text_input(
         "Search findings",
-        placeholder="Search by title, ID, or severity..."
+        placeholder="Search by title, ID, severity, or file path..."
     )
+
+    # Severity filter
+    available_severities = [
+        level
+        for level in ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"]
+        if level in df["severity"].values
+    ]
 
     severity_filter = st.multiselect(
         "Filter by severity",
-        ["CRITICAL", "HIGH", "MEDIUM", "LOW"],
-        default=["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+        available_severities,
+        default=available_severities
     )
 
     filtered = df[
         df["severity"].isin(severity_filter)
     ].copy()
 
+    # Search across multiple fields
     if search:
+        searchable_columns = [
+            column
+            for column in [
+                "title",
+                "id",
+                "severity",
+                "resource",
+                "source_file",
+                "description"
+            ]
+            if column in filtered.columns
+        ]
 
-        search_mask = (
-            filtered["title"].str.contains(
-                search, case=False, na=False
-            )
-            |
-            filtered["id"].str.contains(
-                search, case=False, na=False
-            )
+        search_mask = pd.Series(
+            False,
+            index=filtered.index
         )
+
+        for column in searchable_columns:
+            search_mask |= (
+                filtered[column]
+                .fillna("")
+                .astype(str)
+                .str.contains(
+                    search,
+                    case=False,
+                    na=False,
+                    regex=False
+                )
+            )
 
         filtered = filtered[search_mask]
 
-    st.caption(f"{len(filtered)} findings displayed")
+    # Sort by risk
+    filtered = filtered.sort_values(
+        "risk_score",
+        ascending=False
+    ).reset_index(drop=True)
+
+    st.caption(
+        f"{len(filtered)} findings displayed "
+        f"out of {len(df)} total findings."
+    )
+
+    # Findings table
+    display_columns = [
+        column
+        for column in [
+            "risk_score",
+            "severity",
+            "id",
+            "title",
+            "resource",
+            "source_file"
+        ]
+        if column in filtered.columns
+    ]
 
     st.dataframe(
-        filtered[
-            ["risk_score", "severity", "id", "title", "resource"]
-        ],
+        filtered[display_columns],
         use_container_width=True,
         hide_index=True
     )
 
     st.divider()
 
+    # Individual finding selection
     st.subheader("Finding Details")
 
     if not filtered.empty:
 
-        selected_id = st.selectbox(
+        finding_options = list(range(len(filtered)))
+
+        selected_index = st.selectbox(
             "Choose a finding",
-            filtered["id"].tolist(),
-            format_func=lambda x: (
-                f"{x} — "
-                f"{filtered.loc[filtered['id'] == x, 'title'].iloc[0]}"
+            finding_options,
+            format_func=lambda i: (
+                f"{filtered.iloc[i].get('id', 'Unknown')} — "
+                f"{filtered.iloc[i].get('title', 'Untitled')} "
+                f"({filtered.iloc[i].get('resource', 'Unknown resource')})"
             )
         )
 
-        selected = filtered[
-            filtered["id"] == selected_id
-        ].iloc[0]
+        selected = filtered.iloc[selected_index]
 
-        st.markdown(f"### {selected['title']}")
+        st.markdown(f"### {selected.get('title', 'Untitled')}")
 
         c1, c2, c3 = st.columns(3)
 
-        c1.metric("Severity", selected["severity"])
-        c2.metric("Risk Score", f"{selected['risk_score']}/10")
-        c3.metric("Rule ID", selected["id"])
+        c1.metric(
+            "Severity",
+            selected.get("severity", "UNKNOWN")
+        )
+
+        c2.metric(
+            "Risk Score",
+            f"{selected.get('risk_score', 0)}/10"
+        )
+
+        c3.metric(
+            "Rule ID",
+            selected.get("id", "N/A")
+        )
+
+        st.divider()
 
         st.markdown("**Description**")
-        st.write(selected["description"])
+        st.write(selected.get("description", "Not available."))
 
         st.markdown("**Recommended Fix**")
-        st.write(selected["resolution"])
+        st.write(selected.get("resolution", "Not available."))
 
-        st.markdown("**Affected Resource**")
-        st.code(str(selected["resource"]))
+        st.markdown("**Affected Resource / File**")
+        st.code(str(selected.get("resource", "Not available.")))
 
-        with st.expander("View source code context", expanded=True):
+        if selected.get("source_file"):
+            st.markdown("**Source File**")
+            st.code(str(selected["source_file"]))
+
+        with st.expander("View source code context", expanded=False):
 
             source_lines = selected.get("source_lines", [])
 
@@ -584,7 +1093,10 @@ elif page == "Findings":
                 st.code(code, language="yaml")
 
             else:
-                st.info("Source context unavailable.")
+                st.info(
+                    "Source code context is not available "
+                    "for this saved scan."
+                )
 
         if selected.get("reference"):
             st.markdown(
@@ -595,7 +1107,8 @@ elif page == "Findings":
         st.info("No findings match your filters.")
 
 
-# ==================================================
+
+
 # REMEDIATION PAGE
 # ==================================================
 
@@ -684,9 +1197,17 @@ elif page == "Remediation":
 
     else:
 
-        try:
+        original_yaml = st.session_state.get("uploaded_yaml")
 
-            original_yaml = st.session_state["uploaded_yaml"]
+        if original_yaml is None:
+            st.info(
+                "The original YAML file is not available for this scan. "
+                "Upload the affected Kubernetes YAML file to generate "
+                "a proposed configuration."
+            )
+            st.stop()
+
+        try:
 
             document = yaml.safe_load(original_yaml)
 

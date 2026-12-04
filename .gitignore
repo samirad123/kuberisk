@@ -22,3 +22,17 @@ data/trivy-report.json
 *.db
 *.sqlite
 *.sqlite3
+# Deployment secrets
+.env
+*.pem
+*.key
+
+# Local database and backups
+*.db
+*.backup
+
+# Python and local environments
+venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
