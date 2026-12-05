@@ -11,7 +11,6 @@ COPY --from=trivy /usr/local/bin/trivy /usr/local/bin/trivy
 
 COPY backend ./backend
 COPY scanner ./scanner
-COPY data ./data
 
 ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
