@@ -1,13 +1,15 @@
 import json
 import subprocess
 import tempfile
+import os
+import shutil
 from pathlib import Path
 
 from scanner.parser import parse_trivy_report
 from scanner.risk_engine import prioritize_findings
 
 
-TRIVY_PATH = "/opt/homebrew/bin/trivy"
+TRIVY_PATH = os.getenv("TRIVY_PATH") or shutil.which("trivy") or "/usr/local/bin/trivy"
 
 
 def scan_kubernetes_config(yaml_content: bytes):
